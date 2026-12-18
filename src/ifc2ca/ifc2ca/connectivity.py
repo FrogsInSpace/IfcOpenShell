@@ -26,12 +26,12 @@ along its own axes. Along a connection those ties form a star around each connec
 meet, at a corner shared by several joints or by two supports, the ties close a loop, and the last relation of
 the loop repeats what the others already impose. Code_Aster refuses a redundant relation.
 
-So at each point where connections end, the ties and restraints are taken row by row over the nodes at that
-point and the ground, each row a linear equation along its axis, and a row is kept only when the rows kept
-before it do not already imply it. Translations and rotations are taken apart, relations on all three axes of a
-kind before those on fewer. Where the axes of the relations on fewer axes are at right angles to each other, as
-the model's own are, the equations part by axis and a spanning tree of the ties along each axis keeps the same
-rows; that is quicker, and taken there.
+So at each point where connections end, or where two lines of one member cross, the ties and restraints are
+taken row by row over the nodes at that point and the ground, each row a linear equation along its axis, and a
+row is kept only when the rows kept before it do not already imply it. Translations and rotations are taken
+apart, relations on all three axes of a kind before those on fewer. Where the axes of the relations on fewer
+axes are at right angles to each other, as the model's own are, the equations part by axis and a spanning tree of
+the ties along each axis keeps the same rows; that is quicker, and taken there.
 """
 
 from __future__ import annotations
@@ -40,15 +40,35 @@ import logging
 
 import numpy as np
 
+from .errors import message_name
+from .geometry import (
+    border_points,
+    distinct_points,
+    end_points,
+    face_point_off,
+    geometry_distance,
+    inside_line,
+    line_stretches_met,
+    meets_whole_line,
+    points_inside_line,
+    polygon_plane,
+    segment_crossings,
+)
+from .loads import FORCES, MOMENTS
+from .runtime import DEPENDENT as _DEPENDENT
+from .runtime import GROUND
+from .runtime import redundant_by_rank as _redundant_by_rank
+
 logger = logging.getLogger(__name__)
 
 DOF_NAMES = ("dx", "dy", "dz", "drx", "dry", "drz")
 _KINDS = {"T": ("dx", "dy", "dz"), "R": ("drx", "dry", "drz")}
 
+# A load's component along a direction is load where it exceeds this share of the load's own size.
+_LOAD_SHARE = 1e-9
+
 # Points closer than this fraction of the model's extent are the same point.
 RELATIVE_TOLERANCE = 1e-6
-
-GROUND = ("ground",)
 
 
 def _dofs(name: str) -> tuple[str, str, str]:
@@ -57,11 +77,6 @@ def _dofs(name: str) -> tuple[str, str, str]:
 
 def _kind(name: str) -> str:
     return "T" if name in _KINDS["T"] else "R"
-
-
-# A row is implied by the rows kept before it when less than this fraction of it lies outside their span: two
-# ties along axes about 1e-4 radians apart are one.
-_DEPENDENT = 1e-4
 
 
 class _UnionFind:
@@ -116,7 +131,7 @@ def _complement(axes: list) -> list[tuple]:
 
 
 class FreeConnectionsError(ValueError):
-    """Connections leave directions of their nodes that nothing reaches: Code_Aster cannot solve the model."""
+    """Relationships join members to connections their topology does not reach (relation_gaps)."""
 
 
 def find_free_directions(data: dict, written_springs) -> None:
@@ -131,27 +146,34 @@ def find_free_directions(data: dict, written_springs) -> None:
             conn["free_directions"] = []
             continue
         reached = {"T": [], "R": []}
-        liaisons = conn["liaisons"]
-        for name, axis in zip(liaisons["names"], liaisons["axes"]):
-            reached[_kind(name)].append(axis)
-        for i, stiffness in enumerate(conn["stiffnesses"]):
-            if stiffness > 0:
-                reached[_kind(DOF_NAMES[i])].append(conn["orientation"][i % 3])
-        for rel in conn["related_members"]:
-            if rel["eccentricity"]:
-                # Unified with the connection node on all six degrees of freedom.
-                reached["T"].extend(np.eye(3).tolist())
-                reached["R"].extend(np.eye(3).tolist())
-                continue
-            for name, axis in zip(rel["liaisons"]["names"], rel["liaisons"]["axes"]):
-                reached[_kind(name)].append(axis)
-            if written_springs(rel):
-                for i, stiffness in enumerate(rel["stiffnesses"]):
-                    if stiffness > 0:
-                        reached[_kind(DOF_NAMES[i])].append(rel["orientation"][i % 3])
+        for kind, axis in _reaching(conn, written_springs):
+            reached[kind].append(axis)
         conn["free_directions"] = [
             (_dofs(_KINDS[kind][0]), direction) for kind in ("T", "R") for direction in _complement(reached[kind])
         ]
+
+
+def _reaching(conn: dict, written_springs) -> list[tuple]:
+    """(kind, axis) of each row and spring that reaches a connection's nodes, in order: its own restraint and
+    springs, then the rows of each relation to it, and the springs of those whose springs are written."""
+    reaching = _rows_and_springs(conn, True)
+    for rel in conn["related_members"]:
+        if rel["eccentricity"]:
+            # Unified with the connection node on all six degrees of freedom.
+            reaching += [(kind, axis) for kind in ("T", "R") for axis in np.eye(3).tolist()]
+        else:
+            reaching += _rows_and_springs(rel, written_springs(rel))
+    return reaching
+
+
+def _rows_and_springs(item: dict, springs: bool) -> list[tuple]:
+    """(kind, axis) of each row of a connection's or relationship's liaisons, then, with springs, of each of its
+    degrees of freedom a spring holds."""
+    found = [(_kind(name), axis) for name, axis in zip(item["liaisons"]["names"], item["liaisons"]["axes"])]
+    if springs:
+        stiffnesses = enumerate(item["stiffnesses"])
+        found += [(_kind(DOF_NAMES[i]), item["orientation"][i % 3]) for i, stiffness in stiffnesses if stiffness > 0]
+    return found
 
 
 def _direction_name(direction) -> str:
@@ -163,7 +185,7 @@ def _direction_name(direction) -> str:
 
 
 def free_connections_report(data: dict) -> list[str]:
-    """One line per connection that leaves directions free, naming them and what to change. Empty if none does."""
+    """One line per connection that leaves directions free, naming them. Empty if none does."""
     lines = []
     for conn in data["connections"]:
         free = conn.get("free_directions") or []
@@ -174,100 +196,33 @@ def free_connections_report(data: dict) -> list[str]:
             names = [_direction_name(direction) for d, direction in free if tuple(d) == dofs]
             if names:
                 parts.append(f"{kind} {', '.join(names)}")
-        lines.append(
-            f"{conn['ref_id'].replace('|', ' #')} '{conn.get('Name') or ''}': {' and '.join(parts)} reach no member, restraint or "
-            "spring. Make one of its relationships rigid in these directions, or give them a spring."
-        )
+        lines.append(f"{conn['ref_id'].replace('|', ' #')} '{conn.get('Name') or ''}': {' and '.join(parts)}")
     return lines
 
 
-def _point_segment(p, a, b) -> float:
-    ab = b - a
-    denominator = float(ab @ ab)
-    t = 0.0 if denominator == 0.0 else min(1.0, max(0.0, float((p - a) @ ab) / denominator))
-    return float(np.linalg.norm(p - (a + t * ab)))
-
-
-def _segment_segment(a, b, c, d) -> float:
-    """The shortest distance between segments ab and cd."""
-    u, v, w = b - a, d - c, a - c
-    uu, uv, vv, uw, vw = float(u @ u), float(u @ v), float(v @ v), float(u @ w), float(v @ w)
-    denominator = uu * vv - uv * uv
-    if uu == 0.0 or vv == 0.0 or denominator <= 1e-12 * uu * vv:
-        # A point, or parallel segments: the nearest pair includes an end of one of them.
-        return min(_point_segment(a, c, d), _point_segment(b, c, d), _point_segment(c, a, b), _point_segment(d, a, b))
-    s = min(1.0, max(0.0, (uv * vw - vv * uw) / denominator))
-    t = min(1.0, max(0.0, (uu * vw - uv * uw) / denominator))
-    distance = float(np.linalg.norm(a + s * u - (c + t * v)))
-    return min(
-        distance, _point_segment(a, c, d), _point_segment(b, c, d), _point_segment(c, a, b), _point_segment(d, a, b)
-    )
-
-
-def _plane(polygon):
-    """A planar polygon's unit normal (Newell's method) and a point of it."""
-    normal = np.zeros(3)
-    for p, q in zip(polygon, np.roll(polygon, -1, axis=0)):
-        normal += np.cross(p, q)
-    return normal / np.linalg.norm(normal), polygon[0]
-
-
-def _inside(point, polygon, normal) -> bool:
-    """Whether a point of the polygon's plane lies inside it: crossings along a ray in the plane's projection."""
-    drop = int(np.argmax(np.abs(normal)))
-    keep = [i for i in range(3) if i != drop]
-    x, y = point[keep]
-    inside = False
-    for p, q in zip(polygon[:, keep], np.roll(polygon[:, keep], -1, axis=0)):
-        if (p[1] > y) != (q[1] > y) and x < p[0] + (y - p[1]) * (q[0] - p[0]) / (q[1] - p[1]):
-            inside = not inside
-    return inside
-
-
-def _edges(polygon):
-    return list(zip(polygon, np.roll(polygon, -1, axis=0)))
-
-
-def _point_polygon(p, polygon) -> float:
-    normal, origin = _plane(polygon)
-    height = float((p - origin) @ normal)
-    if _inside(p - height * normal, polygon, normal):
-        return abs(height)
-    return min(_point_segment(p, a, b) for a, b in _edges(polygon))
-
-
-def _segment_polygon(a, b, polygon) -> float:
-    normal, origin = _plane(polygon)
-    ha, hb = float((a - origin) @ normal), float((b - origin) @ normal)
-    if ha * hb <= 0.0 and ha != hb:
-        crossing = a + (b - a) * ha / (ha - hb)
-        if _inside(crossing, polygon, normal):
-            return 0.0
-    return min(
-        _point_polygon(a, polygon),
-        _point_polygon(b, polygon),
-        *(_segment_segment(a, b, c, d) for c, d in _edges(polygon)),
-    )
-
-
-def geometry_distance(geometry_a, type_a: str, geometry_b, type_b: str) -> float:
-    """The shortest distance between two items' topology: a Vertex (a point), an Edge (a segment) or a Face (a
-    planar polygon), as parsed."""
-    a, b = np.asarray(geometry_a, dtype=float), np.asarray(geometry_b, dtype=float)
-    if type_a == "Face" and type_b != "Face":
-        return geometry_distance(geometry_b, type_b, geometry_a, type_a)
-    if type_b == "Vertex" and type_a != "Vertex":
-        return geometry_distance(geometry_b, type_b, geometry_a, type_a)
-    if type_a == "Vertex":
-        if type_b == "Vertex":
-            return float(np.linalg.norm(a - b))
-        return _point_segment(a, *b) if type_b == "Edge" else _point_polygon(a, b)
-    if type_a == "Edge":
-        return _segment_segment(*a, *b) if type_b == "Edge" else _segment_polygon(*a, b)
-    return min(
-        *(_segment_polygon(p, q, b) for p, q in _edges(a)),
-        *(_segment_polygon(p, q, a) for p, q in _edges(b)),
-    )
+def loaded_free_directions(data: dict) -> list[str]:
+    """One line per direction of a connection that no relation, restraint or spring reaches (find_free_directions)
+    and that a load acts along, naming the connection, the direction and the load cases. The model gives such a
+    load no path: restrained, the direction would take it as a reaction and no member would carry it. Empty if no
+    load acts along one."""
+    names = [case.get("Name") or f"#{case['id']}" for case in data.get("load_cases", [])]
+    lines = []
+    for conn in data["connections"]:
+        loads = (conn.get("loads") or {}).get("loadsLC")
+        if not loads:
+            continue
+        for dofs, direction in conn.get("free_directions") or []:
+            translation = tuple(dofs) == ("DX", "DY", "DZ")
+            vectors = np.array([loads.get(key, np.zeros(len(names))) for key in (FORCES if translation else MOMENTS)])
+            along = np.abs(np.asarray(direction, dtype=float) @ vectors)
+            cases = [
+                name for name, a, size in zip(names, along, np.linalg.norm(vectors, axis=0)) if a > _LOAD_SHARE * size
+            ]
+            if cases:
+                kind = "translation along" if translation else "rotation about"
+                where = message_name(conn["ref_id"], conn.get("Name"))
+                lines.append(f"{where}: {kind} {_direction_name(direction)}, loaded in {', '.join(cases)}")
+    return lines
 
 
 def relation_gaps(data: dict) -> list[dict]:
@@ -302,9 +257,11 @@ def relation_gaps(data: dict) -> list[dict]:
 
 def gaps_report(data: dict) -> list[str]:
     """One line per relation_gaps entry, naming the member, the connection and the relationship, and what to
-    change. Empty if there is none."""
+    change, with the distance in the file's length unit. Empty if there is none."""
+    unit = data.get("length_unit") or {"symbol": "m", "metres": 1.0}
     return [
-        f"{gap['member'].replace('|', ' #')} '{gap['member_name'] or ''}' is {gap['distance']:.6g} from "
+        f"{gap['member'].replace('|', ' #')} '{gap['member_name'] or ''}' is "
+        f"{gap['distance'] / unit['metres']:.6g} {unit['symbol']} from "
         f"{gap['connection'].replace('|', ' #')} '{gap['connection_name'] or ''}', which "
         f"{gap['relation'].replace('|', ' #')} relates it to. Join them where they meet, or relate them with an "
         "IfcRelConnectsWithEccentricity."
@@ -312,144 +269,168 @@ def gaps_report(data: dict) -> list[str]:
     ]
 
 
+def off_members_report(data: dict) -> list[str]:
+    """One line per curve or surface connection that lies partly off the members related to it, naming it and a
+    place of it off them, in the file's length unit: a line support running past its slab's corners or past the
+    end of its beam, a line support that a beam only crosses, a surface support larger than its slab. A surface
+    connection is held to the surfaces related to it in its own plane, where it has any: a surface support under
+    a beam holds the beam's line alone. A connection related with an IfcRelConnectsWithEccentricity is left out."""
+    tolerance = model_tolerance(data)
+    unit = data.get("length_unit") or {"symbol": "m", "metres": 1.0}
+    related = {}
+    for member in data["members"]:
+        for rel in member["connections"]:
+            related.setdefault(rel["related_connection"], []).append((rel, member))
+
+    def place(point) -> str:
+        return "(" + ", ".join(f"{float(v) / unit['metres']:.6g}" for v in point) + f") {unit['symbol']}"
+
+    lines = []
+    for conn in data["connections"]:
+        rels = related.get(conn["ref_id"], [])
+        if not rels or any(rel["eccentricity"] for rel, _ in rels):
+            continue
+        where = f"{conn['ref_id'].replace('|', ' #')} '{conn.get('Name') or ''}'"
+        if conn["geometry_type"] == "Edge":
+            a, b = (np.array(p, dtype=float) for p in conn["geometry"])
+            length = float(np.linalg.norm(b - a))
+            reached = 0.0
+            stretches = sorted(s for _, member in rels for s in line_stretches_met(member, conn, tolerance))
+            for start, end in stretches + [(length, length)]:
+                if start - reached > tolerance:
+                    off = [a + (b - a) * reached / length, a + (b - a) * start / length]
+                    lines.append(
+                        f"{where}: its line from {place(off[0])} to {place(off[1])} lies on none of its members"
+                    )
+                reached = max(reached, end)
+        elif conn["geometry_type"] == "Face":
+            normal, origin = polygon_plane(np.array(conn["geometry"], dtype=float))
+            surfaces = [
+                member["geometry"]
+                for _, member in rels
+                if member["geometry_type"] == "Face"
+                and all(abs(float((np.array(p) - origin) @ normal)) <= tolerance for p in member["geometry"])
+            ]
+            point = face_point_off(conn, surfaces, tolerance) if surfaces else None
+            if point is not None:
+                lines.append(f"{where}: its point {place(point)} lies on none of the surfaces related to it")
+    return lines
+
+
+def check_gaps(data: dict, check_connections: bool = True) -> None:
+    """Raise FreeConnectionsError naming the relationships that join a member to a connection its topology does not
+    reach (gaps_report), the connections that lie partly off their members (off_members_report), and the loads
+    along directions nothing reaches, once find_free_directions has found them (loaded_free_directions); with
+    check_connections False, log them as a warning."""
+    gaps, off, loaded = gaps_report(data), off_members_report(data), loaded_free_directions(data)
+    if not gaps and not off and not loaded:
+        return
+    lines = []
+    if loaded:
+        lines += [
+            f"{len(loaded)} load(s) act along a direction of a connection that no member, restraint or spring "
+            "reaches, so nothing in the model can carry them. Make a relationship to the connection hold that "
+            "direction, restrain the connection or give it a spring there, or remove the load:",
+            *loaded,
+        ]
+    if gaps:
+        lines += [f"{len(gaps)} relationship(s) join a member to a connection it does not reach:", *gaps]
+    if off:
+        lines += [
+            f"{len(off)} connection(s) lie partly off the members related to them. Draw each within its members, "
+            "or relate it to a member that lies there:",
+            *off,
+        ]
+    if check_connections:
+        raise FreeConnectionsError("\n".join(lines))
+    logger.warning("\n".join(lines))
+
+
 def has_springs(condition) -> bool:
     return bool(condition) and any(isinstance(v, float) and v > 0 for v in condition.values())
 
 
-def _cells(mesh, group: str) -> list[list[int]]:
-    """The node indices of each cell of a group of the mesh."""
-    if group not in mesh.cell_sets:
-        raise ValueError(f"The mesh has no cell group {group}")
-    return [cell for block, indices in zip(mesh.cells, mesh.cell_sets[group]) for cell in block.data[indices].tolist()]
-
-
-def _tributary_lengths(mesh, edge_group: str) -> dict[int, float]:
-    """Each node of the segments of a group, with half the length of each segment it ends. Segments of two nodes
-    only: a quadratic mesh, whose segments have three, is refused."""
-    lengths = {}
-    for cell in _cells(mesh, edge_group):
-        if len(cell) != 2:
-            raise ValueError(
-                f"The connection {edge_group} is meshed with segments of {len(cell)} nodes; the tributary length of "
-                "its nodes is defined for segments of two nodes only"
-            )
-        half = float(np.linalg.norm(mesh.points[cell[0]] - mesh.points[cell[1]])) / 2
-        for node in cell:
-            lengths[node] = lengths.get(node, 0.0) + half
-    return lengths
-
-
-def plan_springs(data: dict, mesh) -> list[dict]:
-    """Discrete springs of curve connections, each with the stiffness of the length it stands for.
-
-    A stiffness by length on a curve connection, to the ground or between the connection and a member, is
-    applied at each node of the connection times the node's tributary length, half the length of each
-    segment of the connection the node ends. The lengths are read from the mesh, the cells of a spring
-    group taking the length of their connection node. The cells whose length differs from the most common
-    one, usually those at the ends, get groups of their own.
-
-    Sets "springs" on each curve connection and each relationship to one, a list of (cell group, six
-    stiffnesses), and returns the groups to define in the command file: {"name", "coordinates"} for the
-    cells near a point, then {"name", "intersec"} and {"name", "diffe"} built from them."""
+def plan_springs(data: dict) -> list[dict]:
+    """The springs of curve connections, which the command file gives the stiffness of the length each node
+    stands for, measured on the mesh it reads (runtime.line_spring_occurrences): {"cells", "line", "CARA", "VALE"}, a
+    connection's springs to the ground on its point cells (K_TR_D_N) and a relationship's on its zero-length
+    segments to the member (K_TR_D_L), each stiffness by length. A member that may meet only part of the line
+    (partial_line_relations) has "stretches" as well, the (start, end) points of the stretches it lies on, which
+    alone count in the lengths its nodes stand for. Sets "springs" on each curve connection, the (cell group, six
+    stiffnesses) written as they are: zero on the point cells of a connection without springs to the ground."""
     tolerance = model_tolerance(data)
-    points, groups, counter = [], [], [0]
-
-    def point_group(coordinates):
-        for point in points:
-            if np.linalg.norm(np.subtract(point["coordinates"], coordinates)) <= tolerance:
-                return point["name"]
-        points.append({"name": f"TP_{len(points) + 1}", "coordinates": tuple(float(v) for v in coordinates)})
-        return points[-1]["name"]
-
-    def split(group, lengths_of_cells, stiffnesses):
-        """(group, stiffnesses times length) entries for the cells of a group, by tributary length."""
-        # Lengths equal to a billionth of the longest are the same, whatever the model's unit of length.
-        largest = max(lengths_of_cells.values())
-        keys = {cell: round(length / largest, 9) for cell, length in lengths_of_cells.items()}
-        common_key = max(set(keys.values()), key=list(keys.values()).count)
-        common = next(length for cell, length in lengths_of_cells.items() if keys[cell] == common_key)
-        entries, apart = [], []
-        for cell, length in lengths_of_cells.items():
-            if keys[cell] != common_key:
-                counter[0] += 1
-                name = f"TK_{counter[0]}"
-                groups.append({"name": name, "intersec": (point_group(mesh.points[cell[0]]), group)})
-                entries.append((name, tuple(k * length for k in stiffnesses)))
-                apart.append(name)
-        if apart:
-            counter[0] += 1
-            name = f"TK_{counter[0]}"
-            groups.append({"name": name, "diffe": (group, *apart)})
-            entries.append((name, tuple(k * common for k in stiffnesses)))
-        else:
-            entries.append((group, tuple(k * common for k in stiffnesses)))
-        return entries
-
+    members = {member["ref_id"]: member for member in data["members"]}
+    partial = partial_line_relations(data)
+    springs = []
     for conn in data["connections"]:
         if conn["geometry_type"] != "Edge":
             continue
         group = conn["groupName"]
+        conn["springs"] = []
         if any(k > 0 for k in conn["stiffnesses"]):
-            if mesh is None:
-                raise ValueError(
-                    f"The springs of {conn['ref_id']} need the mesh, for the length of each node: give create_comm its mesh_path"
-                )
-            lengths = _tributary_lengths(mesh, group)
-            cells = {tuple(c): lengths[c[0]] for c in _cells(mesh, group + "_0D")}
-            conn["springs"] = split(group + "_0D", cells, conn["stiffnesses"])
+            springs.append({"cells": group + "_0D", "line": group, "CARA": "K_TR_D_N", "VALE": conn["stiffnesses"]})
         else:
-            conn["springs"] = [(group + "_0D", conn["stiffnesses"])]
+            conn["springs"] = [(group + "_0D", tuple(conn["stiffnesses"]))]
+        a, b = (np.array(p, dtype=float) for p in conn["geometry"])
+        u = (b - a) / np.linalg.norm(b - a)
         for rel in conn["related_members"]:
-            rel["springs"] = []
-            if rel["springGroupName"]:
-                if mesh is None:
-                    raise ValueError(
-                        f"The springs of {rel['ref_id']} need the mesh, for the length of each node: give create_comm its mesh_path"
-                    )
-                lengths = _tributary_lengths(mesh, group)
-                cells = {}
-                for cell in _cells(mesh, rel["springGroupName"]):
-                    node = next(n for n in cell if n in lengths)
-                    cells[tuple(cell)] = lengths[node]
-                rel["springs"] = split(rel["springGroupName"], cells, rel["stiffnesses"])
-    return points + groups
+            if not rel["springGroupName"]:
+                continue
+            spring = {"cells": rel["springGroupName"], "line": group, "CARA": "K_TR_D_L", "VALE": rel["stiffnesses"]}
+            if rel["relating_member"] in partial.get(conn["ref_id"], ()):
+                stretches = line_stretches_met(members[rel["relating_member"]], conn, tolerance)
+                spring["stretches"] = [tuple(tuple(float(v) for v in a + t * u) for t in s) for s in stretches]
+            springs.append(spring)
+    return springs
 
 
-def is_flat(data: dict) -> bool:
-    """Whether all the model lies at one z. Code_Aster then takes the mesh as plane, and a point as (x, y)."""
-    zs = []
-    for item in data["members"] + data["connections"]:
-        geometry = item["geometry"]
-        zs.extend([geometry[2]] if item["geometry_type"] == "Vertex" else [p[2] for p in geometry])
-    return bool(zs) and max(zs) - min(zs) <= model_tolerance(data)
+def partial_line_relations(data: dict) -> dict[str, list[str]]:
+    """The members that may meet only part of a curve connection's line, by its ref_id: a member crossing the line,
+    along a stretch of it, or a surface the line runs past. Such a relation pairs the member's nodes with the line's
+    nodes where they meet, a node group of their own; the members related to the line meet all of it together
+    (off_members_report). A member taken here that meets the whole line is paired the same way, with the line's
+    every node."""
+    tolerance = model_tolerance(data)
+    lines = {conn["ref_id"]: conn for conn in data["connections"] if conn["geometry_type"] == "Edge"}
+    partial = {}
+    for member in data["members"]:
+        for rel in member["connections"]:
+            conn = lines.get(rel["related_connection"])
+            if conn is not None and not rel["eccentricity"] and not meets_whole_line(member, conn, tolerance):
+                partial.setdefault(conn["ref_id"], []).append(member["ref_id"])
+    return partial
 
 
-def _end_points(conn: dict) -> list:
-    if conn["geometry_type"] == "Vertex":
-        return [tuple(conn["geometry"])]
-    if conn["geometry_type"] == "Edge":
-        return [tuple(conn["geometry"][0]), tuple(conn["geometry"][1])]
-    return []
+def _line_crossings(data: dict, tolerance: float) -> list[tuple]:
+    """The points where two curve connections of one member cross inside both lines, where the member reaches.
+    Neither ends there, yet the member's node there is tied to both, which plan_ties takes as at a point where
+    connections end."""
+    lines = {conn["ref_id"]: conn for conn in data["connections"] if conn["geometry_type"] == "Edge"}
+    points = []
+    for member in data["members"]:
+        refs = sorted(
+            {
+                rel["related_connection"]
+                for rel in member["connections"]
+                if not rel["eccentricity"] and rel["related_connection"] in lines
+            }
+        )
+        for i, one in enumerate(refs):
+            for two in refs[i + 1 :]:
+                points += _crossings_reached(member, lines[one], lines[two], tolerance)
+    return points
 
 
-def _cluster(points: list[tuple], tolerance: float) -> list[tuple]:
-    """Distinct points among the given ones, in order of first appearance."""
-    distinct = []
-    kept = np.empty((len(points), 3))
-    for point in points:
-        if not (np.linalg.norm(kept[: len(distinct)] - point, axis=1) <= tolerance).any():
-            kept[len(distinct)] = point
-            distinct.append(point)
-    return distinct
-
-
-def _inside_edge(point, conn: dict, tolerance: float) -> bool:
-    a, b = (np.array(p, dtype=float) for p in conn["geometry"])
-    ab = b - a
-    t = float(np.dot(np.subtract(point, a), ab) / np.dot(ab, ab))
-    if t * np.linalg.norm(ab) <= tolerance or (1 - t) * np.linalg.norm(ab) <= tolerance:
-        return False
-    return np.linalg.norm(a + t * ab - point) <= tolerance
+def _crossings_reached(member: dict, one: dict, two: dict, tolerance: float) -> list[tuple]:
+    """The points where the lines of curve connections one and two cross inside both, where the member reaches."""
+    segment = [tuple(np.array(p, dtype=float) for p in two["geometry"])]
+    points = []
+    for point in segment_crossings(segment, one, tolerance):
+        inside = inside_line(point, one, tolerance) and inside_line(point, two, tolerance)
+        reached = geometry_distance(point, "Vertex", member["geometry"], member["geometry_type"])
+        if inside and reached <= tolerance:
+            points.append(point)
+    return points
 
 
 def coupling_split_points(data: dict) -> dict[str, list[list[float]]]:
@@ -460,11 +441,14 @@ def coupling_split_points(data: dict) -> dict[str, list[list[float]]]:
     edge, and the edge is meshed piece by piece from those vertices. The connection's line and the other members'
     edges along it are meshed the same way only if they are split at the same points, and their nodes are tied
     pairwise. So each point of a related member that lies inside the line splits the line and every related
-    member's edge along it. So does every point where another connection ends inside the line, so that the line
-    has a node there for plan_ties to tie once."""
+    member's edge along it, and so does each point where the member's line, the border of its surface, or the border
+    of a surface connection of that member crosses the line. So does every point where another connection ends
+    inside the line, or where another line of one of its members crosses it, so that the line has a node there for
+    plan_ties to tie once."""
     tolerance = model_tolerance(data)
     connections = {conn["ref_id"]: conn for conn in data["connections"]}
-    ends = np.array([p for conn in data["connections"] for p in _end_points(conn)], dtype=float).reshape(-1, 3)
+    ends = [p for conn in data["connections"] for p in end_points(conn)] + _line_crossings(data, tolerance)
+    ends = np.array(ends, dtype=float).reshape(-1, 3)
     # Each line's candidates are every connection's end points, then the points of the members it relates.
     candidates = {ref_id: [] for ref_id, conn in connections.items() if conn["geometry_type"] == "Edge"}
     relating = {ref_id: [] for ref_id in candidates}
@@ -474,18 +458,12 @@ def coupling_split_points(data: dict) -> dict[str, list[list[float]]]:
                 relating[rel["related_connection"]].append(member)
     for ref_id, members in relating.items():
         for member in members:
-            geometry = member["geometry"]
-            candidates[ref_id].extend(
-                tuple(p) for p in ([geometry] if member["geometry_type"] == "Vertex" else geometry)
-            )
-            for rel in member["connections"]:
-                if rel["eccentricity"]:
-                    candidates[ref_id].append(tuple(rel["eccentricity"]["point_on_member"]))
+            candidates[ref_id] += _member_split_points(member, connections[ref_id], connections, tolerance)
     split = {}
     for ref_id, points in candidates.items():
         conn = connections[ref_id]
         points = np.vstack([ends, np.array(points, dtype=float).reshape(-1, 3)])
-        inside = _cluster([tuple(p) for p in _points_inside_edge(points, conn, tolerance)], tolerance)
+        inside = distinct_points([tuple(p) for p in points_inside_line(points, conn, tolerance)], tolerance)
         if inside:
             a, b = (np.array(p, dtype=float) for p in conn["geometry"])
             inside.sort(key=lambda p: float(np.dot(np.subtract(p, a), b - a)))
@@ -493,21 +471,29 @@ def coupling_split_points(data: dict) -> dict[str, list[list[float]]]:
     return split
 
 
-def _points_inside_edge(points: np.ndarray, conn: dict, tolerance: float) -> np.ndarray:
-    """The rows of points that _inside_edge accepts for the connection, all at once."""
-    if not len(points):
-        return points
-    a, b = (np.array(p, dtype=float) for p in conn["geometry"])
-    ab = b - a
-    length = float(np.linalg.norm(ab))
-    t = (points - a) @ ab / float(np.dot(ab, ab))
-    inside = (t * length > tolerance) & ((1 - t) * length > tolerance)
-    distance = np.linalg.norm(a + t[:, None] * ab - points, axis=1)
-    return points[inside & (distance <= tolerance)]
+def _member_split_points(member: dict, line: dict, connections: dict, tolerance: float) -> list[tuple]:
+    """The points of a member related to a curve connection that may split the connection's line
+    (coupling_split_points): the member's own points, where its line or the border of its surface crosses the line,
+    the member's ends of its eccentric relations, and where the border of a surface connection of the member crosses
+    the line. connections: every connection, by ref_id."""
+    geometry = member["geometry"]
+    points = [tuple(p) for p in ([geometry] if member["geometry_type"] == "Vertex" else geometry)]
+    if member["geometry_type"] == "Edge":
+        points += segment_crossings([[np.array(p, dtype=float) for p in geometry]], line, tolerance)
+    elif member["geometry_type"] == "Face":
+        points += border_points(member, line, tolerance)
+    for rel in member["connections"]:
+        if rel["eccentricity"]:
+            points.append(tuple(rel["eccentricity"]["point_on_member"]))
+        elif connections[rel["related_connection"]]["geometry_type"] == "Face":
+            # The member's partition splits it where a surface connection's border meets the line too.
+            points += border_points(connections[rel["related_connection"]], line, tolerance)
+    return points
 
 
 def plan_ties(data: dict) -> list[dict]:
-    """Mark the relations to leave out at the points where connections end, and return those points.
+    """Mark the relations to leave out at the points where connections end, or where two lines of one member cross
+    (_line_crossings), and return those points.
 
     A curve connection that such a point lies inside takes part there as one ending there does: its line and the
     edges of its members have a node at the point (coupling_split_points), and its relations there are tied once
@@ -518,11 +504,11 @@ def plan_ties(data: dict) -> list[dict]:
     Requires the "liaisons" of each connection and relationship (scriptCodeAster.CommandFileConstructor)."""
     tolerance = model_tolerance(data)
     connections = data["connections"]
-    end_points = [(i, p) for i, conn in enumerate(connections) for p in _end_points(conn)]
-    points = _cluster([p for _, p in end_points], tolerance)
-    # The tests of _inside_edge, for every point against every connection's end points and lines at once.
-    end_owner = np.array([i for i, _ in end_points], dtype=int)
-    ends = np.array([p for _, p in end_points], dtype=float).reshape(-1, 3)
+    owned_ends = [(i, p) for i, conn in enumerate(connections) for p in end_points(conn)]
+    points = distinct_points([p for _, p in owned_ends] + _line_crossings(data, tolerance), tolerance)
+    # The tests of inside_line, for every point against every connection's end points and lines at once.
+    end_owner = np.array([i for i, _ in owned_ends], dtype=int)
+    ends = np.array([p for _, p in owned_ends], dtype=float).reshape(-1, 3)
     edges = [i for i, conn in enumerate(connections) if conn["geometry_type"] == "Edge"]
     a = np.array([connections[i]["geometry"][0] for i in edges], dtype=float).reshape(-1, 3)
     ab = np.array([connections[i]["geometry"][1] for i in edges], dtype=float).reshape(-1, 3) - a
@@ -538,7 +524,7 @@ def plan_ties(data: dict) -> list[dict]:
         indices = set(end_owner[at_end].tolist()) | set(edge_owner[inside & on_line].tolist())
         here = [connections[i] for i in sorted(indices)]
 
-        dropped = _redundant(_relation_edges(here))
+        dropped = _redundant(_relation_edges(here, _reaches(data, point, tolerance)))
         if dropped:
             name = f"PT_{len(used) + 1}"
             used.append({"name": name, "coordinates": tuple(float(v) for v in point)})
@@ -552,9 +538,21 @@ def plan_ties(data: dict) -> list[dict]:
     return used
 
 
-def _relation_edges(here: list[dict]) -> list[tuple]:
+def _reaches(data: dict, place, tolerance: float):
+    """Whether a member, by ref_id, reaches a point: a member that meets only part of a line takes part in the ties
+    of the line's points it meets alone."""
+    members = {member["ref_id"]: member for member in data["members"]}
+
+    def reaches(ref_id: str) -> bool:
+        member = members[ref_id]
+        return geometry_distance(place, "Vertex", member["geometry"], member["geometry_type"]) <= tolerance
+
+    return reaches
+
+
+def _relation_edges(here: list[dict], reaches) -> list[tuple]:
     """The relations of the connections as edges of a graph: (node a, node b, liaisons, row index, at a vertex),
-    restraints first."""
+    restraints first. A relation to a line is taken only where its member reaches (_reaches)."""
     edges = []
     for conn in here:
         liaisons = conn["liaisons"]
@@ -563,6 +561,8 @@ def _relation_edges(here: list[dict]) -> list[tuple]:
     for conn in here:
         for rel in conn["related_members"]:
             if rel["eccentricity"]:
+                continue
+            if conn["geometry_type"] == "Edge" and not reaches(rel["relating_member"]):
                 continue
             liaisons = rel["liaisons"]
             for i in range(len(liaisons["names"])):
@@ -611,36 +611,6 @@ def _redundant_by_axis(whole: list[tuple], partial: list[tuple], indices: list[i
                 by_axis[axis].union(edge[0], edge[1])
         if not by_axis[axis].union(a, b):
             dropped.append((liaisons, i, at_vertex))
-    return dropped
-
-
-def _redundant_by_rank(edges: list[tuple]) -> list[tuple]:
-    """The rows left out, in order, each one the rows kept before it span."""
-    nodes = {}
-    for a, b, *_ in edges:
-        for node in (a, b):
-            if node != GROUND:
-                nodes.setdefault(node, len(nodes))
-    # An orthonormal basis of the rows kept so far, in its first `count` rows: no more than the columns.
-    basis = np.empty((3 * len(nodes), 3 * len(nodes)))
-    count = 0
-    dropped = []
-    for a, b, liaisons, i, at_vertex in edges:
-        axis = np.asarray(liaisons["axes"][i], dtype=float)
-        row = np.zeros(3 * len(nodes))
-        for node, sign in ((a, 1.0), (b, -1.0)):
-            if node != GROUND:
-                row[3 * nodes[node] : 3 * nodes[node] + 3] += sign * axis
-        norm = float(np.linalg.norm(row))
-        kept = basis[:count]
-        residual = row - kept.T @ (kept @ row)
-        residual -= kept.T @ (kept @ residual)
-        left = float(np.linalg.norm(residual))
-        if left <= _DEPENDENT * norm:
-            dropped.append((liaisons, i, at_vertex))
-        else:
-            basis[count] = residual / left
-            count += 1
     return dropped
 
 
@@ -702,13 +672,25 @@ def line_stretches(data: dict) -> list[dict]:
     return stretches
 
 
-def plan_line_ties(data: dict, stretches: list[dict], groups) -> None:
-    """Leave out, along each stretch whose node group the mesh holds, the relations that repeat others there: an
-    edge relation left out lists the stretch's group in its row's "sans". Requires the "liaisons" of each
-    connection and relationship, and runs after plan_ties."""
+def plan_line_ties(data: dict, stretches: list[dict]) -> None:
+    """Leave out, along each stretch, the relations that repeat others there: an edge relation left out lists the
+    stretch's group in its row's "sans". The command file leaves them out where its mesh has the stretch's node
+    group (runtime.line_tie_occurrences). Requires the "liaisons" of each connection and relationship, and runs after
+    plan_ties. A member that meets part of a line meets a stretch whole or not at all, as the line is split where
+    the member's points lie on it (coupling_split_points), so it takes part where it reaches the stretch's middle."""
     connections = {conn["ref_id"]: conn for conn in data["connections"]}
+    tolerance = model_tolerance(data)
     for stretch in stretches:
-        if stretch["name"] not in groups:
-            continue
-        for liaisons, i, _ in _redundant(_relation_edges([connections[ref] for ref in stretch["connections"]])):
+        here = [connections[ref] for ref in stretch["connections"]]
+        middle = (np.array(stretch["a"]) + np.array(stretch["b"])) / 2
+        for liaisons, i, _ in _redundant(_relation_edges(here, _reaches(data, middle, tolerance))):
             liaisons["sans"][i].append(stretch["name"])
+
+
+def held_on_face(support_axes: list, relation_axes: list) -> list[tuple]:
+    """The directions in which a surface support holds the nodes of a member inside it: those that both the support
+    and the relationship hold rigidly. The member is tied to the support along the relationship's directions and
+    the support to the ground along its own, so its nodes are held along the directions common to both. The
+    support has no mesh of its own (the Salome script): the nodes of a mesh of its face would not match the
+    member's."""
+    return _complement(_complement(support_axes) + _complement(relation_axes))

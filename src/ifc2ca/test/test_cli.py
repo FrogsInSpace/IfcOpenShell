@@ -30,6 +30,7 @@ import ifcopenshell
 import ifcopenshell.guid
 import pytest
 
+from ifc2ca import Ifc2CA
 from ifc2ca.__main__ import _write_csv, main
 
 
@@ -60,6 +61,14 @@ def test_the_checks_after_a_run_are_shown_on_standard_error(ifc, capsys, monkeyp
     assert main([ifc, "info"]) == 0
     assert "INFO Load conversion LC1: shown" in capsys.readouterr().err
     assert not logging.getLogger("ifc2ca").handlers
+
+
+def test_mesh_passes_the_connection_check_choice(ifc, capsys, monkeypatch):
+    calls = []
+    monkeypatch.setattr(Ifc2CA, "create_mesh", lambda self, model, parameters, **kwargs: calls.append(kwargs) or {})
+    assert main([ifc, "mesh", "--mesh-size", "0.5"]) == 0
+    assert main([ifc, "mesh", "--mesh-size", "0.5", "--skip-connection-check"]) == 0
+    assert calls == [{"check_connections": True}, {"check_connections": False}]
 
 
 def test_mesh_then_run_without_docker(ifc, capsys, monkeypatch):
@@ -146,6 +155,8 @@ NESTED = {
     "Displacements": {"LC1": {"gB1": {"item": "B1", "node": [3], "s": [0.5], "DX": [2.5e-05]}}},
     "Reactions": {"LC1": {"gBase": {"item": "Base", "x": [0.0], "FZ": [1000.0]}}},
 }
+# The unit of each column of ROWS in the frame's file, which is in metres and newtons.
+UNITS = {"s": "m", "DX": "m", "x": "m", "FZ": "N"}
 
 
 def test_results_as_json_are_one_document_nested_by_field_case_and_item(ifc, meshed, tmp_path, capsys):
@@ -155,7 +166,7 @@ def test_results_as_json_are_one_document_nested_by_field_case_and_item(ifc, mes
     assert main([ifc, *command, "-o", str(output)]) == 0
     assert calls == [(mesh["name"], "Any", ["Displacements", "Reactions"])]
     text = output.read_text()
-    assert json.loads(text) == NESTED
+    assert json.loads(text) == {"units": UNITS, **NESTED}
     assert text.count("\n") == 1 and " " not in text  # no indentation
     assert f"results: {output} (2 rows)" in capsys.readouterr().out
 
@@ -168,14 +179,14 @@ def test_without_a_file_name_json_goes_beside_the_run_files_named_as_they_are(if
     assert [path.name for path in folder.glob("*.json") if "results" in path.name] == [
         f"{mesh['name']}_{label}_results.json"
     ]
-    assert json.loads((folder / f"{mesh['name']}_{label}_results.json").read_text()) == NESTED
+    assert json.loads((folder / f"{mesh['name']}_{label}_results.json").read_text()) == {"units": UNITS, **NESTED}
 
 
 def test_json_prints_to_standard_output_with_a_dash(ifc, meshed, capsys):
     mesh, _ = meshed
     command = ["results", "--mesh", mesh["name"], "--fields", "Displacements", "Reactions", "--format", "json"]
     assert main([ifc, *command, "-o", "-"]) == 0
-    assert json.loads(capsys.readouterr().out) == NESTED
+    assert json.loads(capsys.readouterr().out) == {"units": UNITS, **NESTED}
     assert not Path("-").exists()
 
 
@@ -192,7 +203,10 @@ def test_one_field_as_csv_goes_to_the_file_given(ifc, meshed, tmp_path, capsys):
     mesh, _ = meshed
     output = tmp_path / "results.csv"
     assert main([ifc, "results", "--mesh", mesh["name"], "--fields", "Reactions", "-o", str(output)]) == 0
-    assert output.read_text().splitlines() == ["result,case,item,global_id,x,FZ", "Reactions,LC1,Base,gBase,0.0,1000.0"]
+    assert output.read_text().splitlines() == [
+        "result,case,item,global_id,x [m],FZ [N]",
+        "Reactions,LC1,Base,gBase,0.0,1000.0",
+    ]
     assert f"Reactions: {output} (1 rows)" in capsys.readouterr().out
 
 
@@ -204,8 +218,8 @@ def test_several_fields_as_csv_are_written_one_file_per_field(ifc, meshed, tmp_p
     assert not output.exists()
     displacements = (tmp_path / "box_Displacements.csv").read_text().splitlines()
     reactions = (tmp_path / "box_Reactions.csv").read_text().splitlines()
-    assert displacements == ["result,case,item,global_id,node,s,DX", "Displacements,LC1,B1,gB1,3,0.5,2.5e-05"]
-    assert reactions == ["result,case,item,global_id,x,FZ", "Reactions,LC1,Base,gBase,0.0,1000.0"]
+    assert displacements == ["result,case,item,global_id,node,s [m],DX [m]", "Displacements,LC1,B1,gB1,3,0.5,2.5e-05"]
+    assert reactions == ["result,case,item,global_id,x [m],FZ [N]", "Reactions,LC1,Base,gBase,0.0,1000.0"]
     printed = capsys.readouterr().out
     assert "Displacements:" in printed and "box_Reactions.csv (1 rows)" in printed
 
@@ -221,11 +235,11 @@ def test_without_a_file_name_csv_goes_beside_the_run_files_named_as_they_are(ifc
     displacements = folder / f"{mesh['name']}_{label}_Displacements.csv"
     reactions = folder / f"{mesh['name']}_{label}_Reactions.csv"
     assert displacements.read_text().splitlines() == [
-        "result,case,item,global_id,node,s,DX",
+        "result,case,item,global_id,node,s [m],DX [m]",
         "Displacements,LC1,B1,gB1,3,0.5,2.5e-05",
     ]
     assert reactions.read_text().splitlines() == [
-        "result,case,item,global_id,x,FZ",
+        "result,case,item,global_id,x [m],FZ [N]",
         "Reactions,LC1,Base,gBase,0.0,1000.0",
     ]
     assert f"Reactions: {reactions} (1 rows)" in capsys.readouterr().out
@@ -233,14 +247,14 @@ def test_without_a_file_name_csv_goes_beside_the_run_files_named_as_they_are(ifc
 
 
 def test_the_csv_names_carry_the_label_of_the_run_files(ifc, meshed, capsys, monkeypatch):
-    # The label is the one run_code_aster names the .comm with, read from the same place, for each target.
+    # The label is the one run_code_aster names the .export with, read from the same place, for each target.
     mesh, _ = meshed
     monkeypatch.setattr(subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0))
     for target in ("Any", "LoadCase", "LoadCombination"):
         assert main([ifc, "run", "--mesh", mesh["name"], "--target", target, "--no-docker"]) == 0
-        comm = Path(json.loads(capsys.readouterr().out)["comm_path"])
+        export = Path(json.loads(capsys.readouterr().out)["export_path"])
         assert main([ifc, "results", "--mesh", mesh["name"], "--target", target, "--fields", "Reactions"]) == 0
-        assert (comm.parent / f"{comm.stem}_Reactions.csv").exists()
+        assert (export.parent / f"{export.stem}_Reactions.csv").exists()
         capsys.readouterr()
 
 
@@ -309,7 +323,7 @@ def test_one_csv_field_prints_to_standard_output_with_a_dash(ifc, meshed, capsys
     folder = Path(ifc).with_name(f"{Path(ifc).stem}_ifc2ca")
     assert main([ifc, "results", "--mesh", mesh["name"], "--fields", "Reactions", "-o", "-"]) == 0
     assert capsys.readouterr().out.splitlines() == [
-        "result,case,item,global_id,x,FZ",
+        "result,case,item,global_id,x [m],FZ [N]",
         "Reactions,LC1,Base,gBase,0.0,1000.0",
     ]
     assert not list(folder.glob("*.csv")) and not Path("-").exists()

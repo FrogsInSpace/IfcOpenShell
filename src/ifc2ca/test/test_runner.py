@@ -25,7 +25,8 @@ from pathlib import Path
 import pytest
 
 from ifc2ca import Ifc2CA
-from ifc2ca.ifc2ca import Ifc2CAError, container_command, find_container_engine
+from ifc2ca.containers import container_command, find_container_engine
+from ifc2ca.ifc2ca import Ifc2CAError
 
 
 def installed(monkeypatch, *engines):
@@ -73,6 +74,24 @@ def test_code_aster_runs_in_the_given_docker_image(project, mesh, calls):
     assert command[0] == "docker" and "example/code_aster:1" in command
     assert command[-2:] == ["run_aster", export.name]
     assert Path(paths["comm_path"]).exists() and export.exists()
+
+
+def test_one_command_file_serves_every_mesh_of_the_model(project, calls):
+    """The command file is the model's, named without a mesh size and the same whatever the mesh: each mesh's
+    export file names it, with its own mesh file and results."""
+    model = project.get_models()[0]
+    texts, exports = [], []
+    for size in (0.5, 0.25):
+        mesh = project.create_mesh(model, {"mesh_size": size})
+        paths = project.run_code_aster(mesh, "LoadCase")
+        comm, export = Path(paths["comm_path"]), Path(paths["export_path"])
+        assert comm.name == f"Model_{model.id()}_LC.comm"
+        lines = export.read_text().splitlines()
+        assert f"F comm {comm.name} D  1" in lines and f"F libr {mesh['name']}.med D  20" in lines
+        assert f"F rmed {mesh['name']}_LC.rmed R  80" in lines
+        texts.append(comm.read_text())
+        exports.append(export.name)
+    assert texts[0] == texts[1] and exports[0] != exports[1]
 
 
 def test_the_default_image_is_simvias_code_aster(project, mesh, calls):
