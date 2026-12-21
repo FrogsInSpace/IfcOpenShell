@@ -490,6 +490,10 @@ class ShaderInfo:
             activity = item[0]
             factor = item[1]
             load = activity.AppliedLoad
+            # A configuration of one value at no location, as RFEM 6 writes, is that value over the whole surface.
+            if load is not None and load.is_a("IfcStructuralLoadConfiguration"):
+                if not load.Locations and len(load.Values) == 1:
+                    load = load.Values[0]
             temp = np.zeros(3)
             if load is not None and load.is_a("IfcStructuralLoadPlanarForce"):
                 temp[0] = load.PlanarForceX if load.PlanarForceX is not None else 0
@@ -523,7 +527,8 @@ class ShaderInfo:
 
     def get_point_connection_rotation(self, point_connection: ifcopenshell.entity_instance) -> np.ndarray:
         """returns the rotation matrix of a structural point connection"""
-        if point_connection.ConditionCoordinateSystem is not None:
+        # IFC2X3 has no ConditionCoordinateSystem.
+        if getattr(point_connection, "ConditionCoordinateSystem", None) is not None:
             placement = ifcopenshell.util.placement.get_placement(point_connection.ConditionCoordinateSystem)
         else:
             placement = np.eye(4)
@@ -885,6 +890,8 @@ class ShaderInfo:
         color = []
         info = []
         maxforce = 0
+        # Labels are placed once the largest load is known, as the shader scales every diagram by it.
+        labels: list[tuple[dict, Vector, Vector]] = []
         line_load_pickables: list[tuple[dict, list[tuple[Vector, Vector]]]] = []
 
         list_of_curve_members = self.curve_members
@@ -1037,12 +1044,9 @@ class ShaderInfo:
                         x = current.x / member_length
                         func = sin(x * 3.1416) * sinus + (-4.0 * x * x + 4.0 * x) * quadratic + constant + current.y
                         if func:
-                            self.text_info.append(
-                                {
-                                    "position": -1 * direction * func / maxforce + start_co + x_axis * current.x,
-                                    "text": f"{func:.{props.force_decimals}f} {unit}",
-                                }
-                            )
+                            label = {"text": f"{func:.{props.force_decimals}f} {unit}"}
+                            self.text_info.append(label)
+                            labels.append((label, start_co + x_axis * current.x, direction * func))
 
                         position.append(positive)
                         coords_for_shader.append((current[0], -1.0, member_length))
@@ -1064,12 +1068,9 @@ class ShaderInfo:
                                 sin(x * 3.1416) * sinus + (-4.0 * x * x + 4.0 * x) * quadratic + constant + nextitem.y
                             )
                             if func:
-                                self.text_info.append(
-                                    {
-                                        "position": -1 * direction * func / maxforce + start_co + x_axis * nextitem.x,
-                                        "text": f"{func:.{props.force_decimals}f} {unit}",
-                                    }
-                                )
+                                label = {"text": f"{func:.{props.force_decimals}f} {unit}"}
+                                self.text_info.append(label)
+                                labels.append((label, start_co + x_axis * nextitem.x, direction * func))
 
                             position.append(positive)
                             coords_for_shader.append((nextitem.x, -1.0, member_length))
@@ -1112,6 +1113,9 @@ class ShaderInfo:
             pickable["segments"] = list(zip(points[:-1], points[1:]))
             if points:
                 pickable["tail"], pickable["tip"] = points[0], points[-1]
+
+        for label, base, offset in labels:
+            label["position"] = base - offset / maxforce
 
     def add_load_pickable(self, activity: ifcopenshell.entity_instance, segments: list, edges: list = ()) -> dict:
         """Make the drawing just added pickable as its applied load, along segments, anywhere on them: hovered, it

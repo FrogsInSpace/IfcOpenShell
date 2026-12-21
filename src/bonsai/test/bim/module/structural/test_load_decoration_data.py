@@ -348,6 +348,20 @@ class TestLocalAxesTurnWithTheItem(NewFile):
         assert np.allclose(values[:3], (0.0, 5.0, 0.0), atol=1e-5)
 
 
+class TestPointConnectionInIFC2X3(NewFile):
+    # IFC2X3 has no ConditionCoordinateSystem: the connection's axes are its object's.
+    def test_its_rotation_is_its_objects(self):
+        ifc = ifcopenshell.file(schema="IFC2X3")
+        tool.Ifc.set(ifc)
+        point = ifc.createIfcStructuralPointConnection(ifcopenshell.guid.new())
+        obj = bpy.data.objects.new("Item", None)
+        bpy.context.scene.collection.objects.link(obj)
+        obj.matrix_world = Matrix.Rotation(math.radians(90), 4, "Z")
+        tool.Ifc.link(point, obj)
+        rotation = ShaderInfo().get_point_connection_rotation(point)
+        assert np.allclose(rotation[:, 0], (0, 1, 0), atol=1e-5)
+
+
 class TestLoadsPerProjectedLength(NewFile):
     """Snow on a rafter is given per horizontal length: per length of the member projected across the load"""
 
@@ -433,6 +447,33 @@ class TestAreaLoadsPerProjectedArea(NewFile):
     def test_a_load_per_true_area_is_as_given(self):
         info, activity, rotation = self.make_load(projected_or_true="TRUE_LENGTH")
         assert np.allclose(info.get_planar_loads_values([(activity, 1.0)], rotation), (0.0, 0.0, -2.0))
+
+
+class TestAreaLoadInAConfiguration(NewFile):
+    """An area load given as a configuration of load values, as RFEM 6 writes even a constant one"""
+
+    def make_load(self, locations=None):
+        ifc = ifcopenshell.file(schema="IFC4")
+        tool.Ifc.set(ifc)
+        ifcopenshell.api.root.create_entity(ifc, ifc_class="IfcProject")
+        member = ifcopenshell.api.root.create_entity(ifc, ifc_class="IfcStructuralSurfaceMember")
+        force = ifc.createIfcStructuralLoadPlanarForce(PlanarForceX=800.0)
+        values = [force] if locations is None else [force] * len(locations)
+        configuration = ifc.createIfcStructuralLoadConfiguration(Values=values, Locations=locations)
+        activity = ifcopenshell.api.structural.add_structural_activity(
+            ifc, ifc_class="IfcStructuralSurfaceAction", applied_load=configuration, structural_member=member
+        )
+        activity.PredefinedType = "CONST" if locations is None else "DISCRETE"
+        tool.Structural.get_structural_props().reference_frame = "GLOBAL_COORDS"
+        return ShaderInfo(), activity
+
+    def test_one_value_at_no_location_is_the_load(self):
+        info, activity = self.make_load()
+        assert np.allclose(info.get_planar_loads_values([(activity, 1.5)], np.eye(3)), (1200.0, 0.0, 0.0))
+
+    def test_values_at_locations_are_not_drawn_as_uniform(self):
+        info, activity = self.make_load(locations=((0.0, 0.0), (1.0, 0.0)))
+        assert np.allclose(info.get_planar_loads_values([(activity, 1.0)], np.eye(3)), (0.0, 0.0, 0.0))
 
 
 class TestLineForcesAlongTheirResultant(NewIfc):
@@ -746,6 +787,30 @@ class TestAreaLoadLabels(NewIfc):
         info = self.get_planar_loads()
         assert info.text_info == []
         assert info.info == []
+
+
+class TestLineLoadLabels(NewIfc):
+    def test_labels_are_on_the_drawn_edge_whichever_member_comes_first(self):
+        # The shader scales every line load by the largest drawn, so its labels must be too: the smaller load first.
+        props = tool.Structural.get_structural_props()
+        for location, z in (((0.0, 0.0, 0.0), -2.0), ((0.0, 5.0, 0.0), -8.0)):
+            props.structural_item_class = "IfcStructuralCurveMember"
+            bpy.context.scene.cursor.location = location
+            bpy.ops.bim.add_structural_item()
+            bpy.ops.object.select_all(action="DESELECT")
+            bpy.context.active_object.select_set(True)
+            case = tool.Ifc.get().by_type("IfcStructuralLoadCase")
+            bpy.ops.bim.apply_structural_load(load_group=str(case[0].id()) if case else "0", z=z)
+        props.reference_frame = "GLOBAL_COORDS"
+        info = ShaderInfo()
+        info.shader = MagicMock()
+        info.get_force_units()
+        info.get_structural_elements_and_activities()
+        info.get_linear_loads()
+        values = [float(label["text"].split()[0]) for label in info.text_info]
+        assert sorted({abs(v) for v in values}) == [2.0, 8.0]
+        for label, value in zip(info.text_info, values):
+            assert abs(label["position"][2]) == pytest.approx(abs(value) / 8.0, abs=1e-5)
 
 
 class TestLoadsRebuiltOnlyWhenTheIfcChanges(NewIfc):
